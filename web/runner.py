@@ -95,13 +95,14 @@ class AccountRun:
 
     def snapshot(self) -> dict:
         with self.lock:
-            # 按更新时间倒序取最近活跃的几个视频(终态后前端按 state 过滤不再展示)
+            # 只看当前真正在看的视频: 已完成(100%)的记录不展示, 按更新时间倒序取最近的
             names_by_update = sorted(
                 self.video_progress, key=lambda n: self.video_progress[n]["updated"], reverse=True
             )
+            active = [n for n in names_by_update if self.video_progress[n].get("percent", 0) < 100]
             videos = [
                 {"name": n, **{k: v for k, v in self.video_progress[n].items() if k != "updated"}}
-                for n in names_by_update[:4]
+                for n in active[:4]
             ]
             return {
                 "state": self.state,

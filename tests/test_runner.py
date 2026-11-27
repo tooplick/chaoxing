@@ -210,5 +210,19 @@ class RunnerTestCase(unittest.TestCase):
         self.assertEqual(rest[0][0], mid + 1)
 
 
+    def test_snapshot_hides_completed_videos(self):
+        """snapshot 只展示未完成(percent<100)的视频, 已完成的记录不出现在"正在观看"里."""
+        from web.runner import AccountRun
+
+        run = AccountRun("test-account")
+        run.video_progress = {
+            "done-a.mp4": {"percent": 100, "pos": "10:00", "total": "10:00", "updated": 1.0},
+            "active.mp4": {"percent": 40, "pos": "04:00", "total": "10:00", "updated": 2.0},
+            "done-b.mp4": {"percent": 100, "pos": "05:00", "total": "05:00", "updated": 3.0},
+        }
+        names = [v["name"] for v in run.snapshot()["videos"]]
+        self.assertEqual(names, ["active.mp4"])
+
+
 if __name__ == "__main__":
     unittest.main()
