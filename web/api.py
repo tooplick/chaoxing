@@ -272,7 +272,10 @@ def start_task(account_id):
     if not account:
         return jsonify({"error": "账号不存在"}), 404
     if _runner.is_running(account_id):
-        return jsonify({"error": "该账号已有任务在运行"}), 409
+        # 已有任务在运行: 停止当前任务, 按本次提交的新课程与参数重新启动
+        _runner.stop(account_id)
+        if not _runner.wait_stopped(account_id, timeout=30):
+            return jsonify({"error": "停止当前任务超时, 请稍后重试"}), 409
 
     data = request.get_json(silent=True) or {}
     course_ids = [str(c).strip() for c in data.get("course_ids", []) if str(c).strip()]

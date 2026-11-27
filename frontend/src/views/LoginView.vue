@@ -85,6 +85,8 @@ async function submit() {
 }
 .login-card {
   width: 380px;
+  max-width: calc(100vw - 24px);
+  box-sizing: border-box;
   padding: 8px 12px;
 }
 .title {

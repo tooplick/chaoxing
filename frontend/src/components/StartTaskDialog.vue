@@ -11,7 +11,7 @@ import { useAccounts } from '../composables/useAccounts'
 const { isMobile } = useIsMobile()
 const { statusOf } = useAccounts()
 
-/** 账号当前是否在运行(运行中可调整并保存, 但不能重复启动) */
+/** 账号当前是否在运行(运行中点启动=停止当前任务并按新配置重启) */
 const isRunning = computed(() =>
   props.account ? ['starting', 'running'].includes(statusOf(props.account.id).state) : false,
 )
@@ -210,7 +210,7 @@ async function start() {
       params: params.value,
       save_default: saveDefault.value,
     })
-    ElMessage.success('任务已启动')
+    ElMessage.success(isRunning.value ? '已停止当前任务, 按新配置重启' : '任务已启动')
     visible.value = false
     emit('started')
   } catch (err: any) {
@@ -228,7 +228,7 @@ async function start() {
         type="info"
         :closable="false"
         style="margin-bottom: 12px"
-        title="该账号有任务运行中：可调整课程与参数后点「保存选择」（下次重启生效），或先停止当前任务再启动"
+        title="该账号有任务运行中：可调整课程与参数后直接点下方按钮，将停止当前任务并按新配置重启"
       />
 
       <div v-loading="loading">
@@ -286,7 +286,7 @@ async function start() {
         <el-collapse-item name="params">
           <template #title>
             <span style="font-weight: 600">刷课参数</span>
-            <span class="muted" style="margin-left: 8px">倍速 / 并发 / 重做等，默认折叠，点开调整</span>
+            <span class="muted hide-mobile" style="margin-left: 8px">倍速 / 并发 / 重做等，默认折叠，点开调整</span>
           </template>
           <el-checkbox v-model="saveDefault" style="margin-bottom: 8px">保存为该账号默认参数</el-checkbox>
           <ParamsForm v-if="params" v-model:params="params" />
@@ -297,8 +297,8 @@ async function start() {
     <template #footer>
       <el-button @click="visible = false">取消</el-button>
       <el-button :loading="saving" :disabled="!selected.length" @click="saveSelection">保存选择</el-button>
-      <el-button type="primary" :loading="starting" :disabled="!selected.length || isRunning" @click="start">
-        {{ isRunning ? '运行中不可启动' : '启动刷课' }}
+      <el-button type="primary" :loading="starting" :disabled="!selected.length" @click="start">
+        {{ isRunning ? '重新刷课' : '启动刷课' }}
       </el-button>
     </template>
   </el-dialog>
@@ -310,5 +310,25 @@ async function start() {
   align-items: center;
   margin-bottom: 10px;
   font-weight: 600;
+}
+
+/* ---------- 移动端: 工具按钮行允许换行, 底部按钮换行且占满更好点按 ---------- */
+@media (max-width: 768px) {
+  .section-title {
+    flex-wrap: wrap;
+    row-gap: 6px;
+  }
+
+  :deep(.el-dialog__footer) {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    gap: 8px;
+  }
+
+  :deep(.el-dialog__footer .el-button) {
+    margin: 0;
+    flex: 1 1 calc(50% - 8px);
+  }
 }
 </style>

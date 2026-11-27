@@ -59,6 +59,22 @@ body {
   body {
     font-size: 14px;
   }
+
+  /* 弹窗统一近全宽, 内容超高时内部滚动, 底部按钮不会被顶出屏幕 */
+  .el-dialog {
+    width: 95% !important;
+  }
+
+  .el-dialog__body {
+    max-height: calc(100vh - 210px);
+    overflow-y: auto;
+  }
+
+  /* 确认框默认 420px, 小屏收窄 */
+  .el-message-box {
+    width: 90% !important;
+    max-width: 420px;
+  }
 }
 
 .muted { color: #909399; font-size: 12px; }
