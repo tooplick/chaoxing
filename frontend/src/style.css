@@ -5,6 +5,35 @@ body,
   margin: 0;
 }
 
+/* 预留滚动条空间: 内容增多出现滚动条时页面宽度不变, 不会被挤压跳动 */
+html {
+  scrollbar-gutter: stable;
+}
+
+/* 细滚动条样式(全局与所有内部滚动容器) */
+*::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+*::-webkit-scrollbar-thumb {
+  background: #c0c4cc;
+  border-radius: 4px;
+}
+
+*::-webkit-scrollbar-thumb:hover {
+  background: #909399;
+}
+
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+* {
+  scrollbar-width: thin;
+  scrollbar-color: #c0c4cc transparent;
+}
+
 body {
   font-family: 'Segoe UI', 'Microsoft YaHei', system-ui, sans-serif;
   background: #f5f7fa;

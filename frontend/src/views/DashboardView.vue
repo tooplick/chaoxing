@@ -159,9 +159,6 @@ async function stopAll() {
       <el-button type="primary" :icon="Plus" @click="openCreate">添加账号</el-button>
       <el-button type="success" :icon="CaretRight" :loading="batchBusy" @click="startAll">全部启动</el-button>
       <el-button type="danger" plain :icon="SwitchButton" :loading="batchBusy" @click="stopAll">全部停止</el-button>
-      <span class="muted" style="margin-left: auto">
-        多账号同 IP 并发存在平台风控风险, 建议各账号 jobs 不要设置过高
-      </span>
     </div>
 
     <AccountTable

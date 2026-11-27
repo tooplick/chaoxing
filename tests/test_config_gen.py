@@ -8,6 +8,7 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from web.store import DEFAULT_PARAMS  # noqa: E402
 from web.config_gen import (  # noqa: E402
     ConfigError,
     build_sections,
@@ -41,6 +42,29 @@ class SanitizeParamsTestCase(unittest.TestCase):
         with self.assertRaises(ConfigError):
             sanitize_params({"notopen_action": "ask"})
 
+    def test_string_false_is_not_truthy(self):
+        params = sanitize_params({"work_redo_enabled": "false", "add_learning_count": "false"})
+        self.assertIs(params["work_redo_enabled"], False)
+        self.assertIs(params["add_learning_count"], False)
+
+    def test_bad_numeric_raises_config_error(self):
+        for bad in ({"speed": "abc"}, {"speed": ""}, {"jobs": None}, {"retry_interval": "x"}):
+            with self.assertRaises(ConfigError):
+                sanitize_params(bad)
+
+    def test_work_auto_submit_flag_written_to_common(self):
+        params = sanitize_params({"work_auto_submit": True})
+        self.assertIs(params["work_auto_submit"], True)
+        sections = build_sections(ACCOUNT, ["100"], params, {}, {})
+        self.assertEqual(sections["common"]["work_auto_submit"], "true")
+
+    def test_missing_work_auto_submit_key_defaults_false(self):
+        """旧账号 params 里没有该键(未经过 sanitize)时不能 KeyError."""
+        params = dict(DEFAULT_PARAMS)
+        params.pop("work_auto_submit")
+        sections = build_sections(ACCOUNT, [], params, {}, {})
+        self.assertEqual(sections["common"]["work_auto_submit"], "false")
+
 
 class ValidateTikuTestCase(unittest.TestCase):
     def test_empty_provider_ok(self):
@@ -69,9 +93,9 @@ class BuildSectionsTestCase(unittest.TestCase):
     def test_common_section_fixed_values(self):
         sections = build_sections(ACCOUNT, ["100", "200"], self.params, self.tiku, {})
         common = sections["common"]
-        # cookies 优先 + Web 端预检, 是子进程无交互运行的前提
-        self.assertEqual(common["use_cookies"], "true")
         self.assertEqual(common["course_list"], "100,200")
+        self.assertEqual(common["work_redo_enabled"], "false")
+        self.assertEqual(common["work_auto_submit"], "false")
         self.assertEqual(common["username"], "13800000000")
 
     def test_tiku_section_disables_llm_check(self):
@@ -84,13 +108,23 @@ class BuildSectionsTestCase(unittest.TestCase):
         self.assertNotIn("tiku", sections)
         self.assertIn("notification", sections)
 
+    def test_percent_password_roundtrip(self):
+        """密码/题库 key 含 % 时写入与读取都不应触发插值错误."""
+        account = {"id": "a1", "username": "13800000000", "password": "Ab%123"}
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "config.ini")
+            write_config(path, account, ["100"], self.params, {}, {})
+            import main
+            common, _tiku, _notice = main.load_config_from_file(path)
+            self.assertEqual(common["password"], "Ab%123")
+
     def test_write_config_roundtrip(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, "config.ini")
             write_config(path, ACCOUNT, ["100"], self.params, self.tiku, {})
-            parser = configparser.ConfigParser()
+            parser = configparser.ConfigParser(interpolation=None)
             parser.read(path, encoding="utf8")
-            self.assertEqual(parser["common"]["use_cookies"], "true")
+            self.assertEqual(parser["common"]["work_auto_submit"], "false")
             self.assertEqual(parser["tiku"]["check_llm_connection"], "false")
             self.assertEqual(parser["common"]["course_list"], "100")
 

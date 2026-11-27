@@ -18,6 +18,8 @@ const testingTiku = ref(false)
 const savingNotification = ref(false)
 const emailTestTo = ref('')
 const testingEmail = ref(false)
+/** 设置是否成功加载: 失败时阻止保存, 避免把空配置覆盖上去清空全局配置 */
+const settingsLoaded = ref(false)
 
 onMounted(async () => {
   try {
@@ -26,12 +28,22 @@ onMounted(async () => {
     Object.assign(notification, notificationRes.notification ?? {})
     if (notification.provider === 'Email' && notification.port === undefined) notification.port = 465
     if (notification.provider === 'Email' && notification.ssl === undefined) notification.ssl = true
+    settingsLoaded.value = true
   } catch (err: any) {
     ElMessage.error(err.message ?? '加载设置失败')
   } finally {
     tikuLoading.value = false
   }
 })
+
+/** 未成功加载设置时阻止保存 */
+function ensureLoaded(): boolean {
+  if (!settingsLoaded.value) {
+    ElMessage.warning('设置加载失败, 请刷新页面重试后再保存, 以免空配置覆盖现有配置')
+    return false
+  }
+  return true
+}
 
 async function testEmail() {
   if (!emailTestTo.value.trim()) {
@@ -51,6 +63,7 @@ async function testEmail() {
 }
 
 async function saveTiku() {
+  if (!ensureLoaded()) return
   savingTiku.value = true
   try {
     await api.putTiku(tiku.value)
@@ -96,6 +109,7 @@ async function testTiku() {
 }
 
 async function saveNotification() {
+  if (!ensureLoaded()) return
   savingNotification.value = true
   try {
     await api.putNotification({ ...notification })

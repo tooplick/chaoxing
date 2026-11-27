@@ -29,7 +29,12 @@ class _NoopRateLimiter:
 
 class JobProcessorTestCase(unittest.TestCase):
     def setUp(self):
-        main.logger.remove()  # 关闭所有 handler，避免测试日志刷屏
+        # logger 是全局单例, logger.remove() 会摘掉所有 sink(chaoxing.log 文件也在内)
+        # 且无法恢复, 污染同进程后续用例; disable 只屏蔽本模块发出的日志
+        main.logger.disable("main")
+
+    def tearDown(self):
+        main.logger.enable("main")
 
     def _make_processor(self, job_info, notopen_action="retry", max_tries=3):
         course = {"title": "课程"}
@@ -44,6 +49,30 @@ class JobProcessorTestCase(unittest.TestCase):
         processor = main.JobProcessor(DummyChaoxing(job_info), [task], config)
         processor.max_tries = max_tries
         return processor, task
+
+    def test_worker_exception_retries_instead_of_hanging(self):
+        """章节处理抛异常(如网络读超时)必须走重试, 不能让 worker 线程崩溃卡死队列."""
+
+        class _ExplodingChaoxing(DummyChaoxing):
+            def get_job_list(self, course, point):
+                raise RuntimeError("HTTPSConnectionPool Read timed out.")
+
+        course = {"title": "课程"}
+        point = {"title": "章节", "has_finished": False}
+        task = main.ChapterTask(index=0, point=point, course=course)
+        config = {"speed": 1.0, "jobs": 1, "notopen_action": "retry", "retry_interval": 0.01}
+        processor = main.JobProcessor(_ExplodingChaoxing({"jobs": [], "job_info": {}}), [task], config)
+        processor.max_tries = 2
+
+        def target():
+            processor.run()
+
+        thread = threading.Thread(target=target)
+        thread.start()
+        thread.join(timeout=5.0)
+        self.assertFalse(thread.is_alive(), "run() 应正常结束, 不应因 worker 异常卡死")
+        self.assertGreaterEqual(len(processor.failed_tasks), 1)
+        self.assertEqual(task.tries, 2)
 
     def _run_with_timeout(self, processor, timeout=5.0):
         """在独立线程中运行 run()，超时抛出异常，避免旧代码无限重试导致测试永久卡死."""

@@ -38,6 +38,8 @@ async function loadQr() {
   try {
     const res = await api.faceQr(props.account.id, props.courseId, props.blockedJob)
     if (!res.ok || !res.qr_base64) throw new Error(res.msg || '获取二维码失败')
+    // await 期间对话框可能已被用户关闭, 此时不再启动轮询(否则 stopPolling 已先执行, 轮询将永久泄漏)
+    if (!visible.value) return
     qrImage.value = `data:image/png;base64,${res.qr_base64}`
     chapter.value = res.chapter ?? ''
     startPolling()
@@ -51,6 +53,11 @@ async function loadQr() {
 function startPolling() {
   stopPolling()
   pollTimer = setInterval(async () => {
+    // 对话框已关闭时停止轮询, 避免泄漏
+    if (!visible.value) {
+      stopPolling()
+      return
+    }
     if (checking.value || !props.account) return
     checking.value = true
     try {

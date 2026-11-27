@@ -7,7 +7,7 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from web.store import DEFAULT_PARAMS, Store, normalize_cookies  # noqa: E402
+from web.store import DEFAULT_PARAMS, Store  # noqa: E402
 
 
 class StoreTestCase(unittest.TestCase):
@@ -37,14 +37,15 @@ class StoreTestCase(unittest.TestCase):
         self.store.update_account(account["id"], {"password": None})
         self.assertEqual(self.store.get_account(account["id"])["password"], "pw")
 
-    def test_cookies_written_normalized(self):
-        account = self.store.create_account("张三", "138", cookies="a=1; b=2\n c=3")
-        cookies_path = os.path.join(self.store.account_dir(account["id"]), "cookies.txt")
-        with open(cookies_path, "r", encoding="utf-8") as f:
-            content = f.read()
-        self.assertEqual(content, "a=1;b=2;c=3")
-        self.assertEqual(normalize_cookies("uid=1;"), "uid=1")
-        self.assertEqual(normalize_cookies(""), "")
+    def test_corrupt_accounts_json_raises_instead_of_wiping(self):
+        with open(os.path.join(self.store.data_dir, "accounts.json"), "w", encoding="utf-8") as f:
+            f.write("{ broken json !!")
+        with self.assertRaises(RuntimeError):
+            self.store.list_accounts()
+
+    def test_default_params_include_auto_submit(self):
+        account = self.store.create_account("张三", "138", password="pw")
+        self.assertIs(account["params"]["work_auto_submit"], False)
 
     def test_email_settings_and_account_field(self):
         self.store.set_email({"host": "smtp.qq.com", "port": 465, "ssl": True,

@@ -58,6 +58,9 @@ class FaceQrParseTestCase(unittest.TestCase):
         self.assertTrue(has_face_demand(STUDY_HTML))
         self.assertFalse(has_face_demand(STUDY_HTML.replace('id="videoCaptureGetQrStatuse" value="1"', 'id="videoCaptureGetQrStatuse" value="0"')))
         self.assertFalse(has_face_demand("<html></html>"))
+        # value 在 id 之前的属性顺序也必须识别, 否则人脸需求会被漏判
+        self.assertTrue(has_face_demand('<input type="hidden" value="1" id="videoCaptureGetQrStatuse"/>'))
+        self.assertFalse(has_face_demand('<input type="hidden" value="0" id="videoCaptureGetQrStatuse"/>'))
 
     def test_parse_study_tokens(self):
         tokens = parse_study_tokens(STUDY_HTML)

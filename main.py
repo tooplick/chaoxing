@@ -60,8 +60,6 @@ def parse_args():
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
 
-    parser.add_argument("--use-cookies", action="store_true", help="使用cookies登录")
-
     parser.add_argument(
         "-c", "--config", type=str, default=None, help="使用配置文件运行程序"
     )
@@ -74,7 +72,7 @@ def parse_args():
         "-s", "--speed", type=float, default=1.0, help="视频播放倍速 (默认1, 最大2)"
     )
     parser.add_argument(
-        "-j", "--jobs", type=int, default=4, help="同时进行的章节数 (默认4, 如果一个章节有多个任务点，不会限制同时处理任务点的数量)"
+        "-j", "--jobs", type=int, default=1, help="同时进行的章节数 (默认1, 如果一个章节有多个任务点，不会限制同时处理任务点的数量)"
     )
 
     parser.add_argument(
@@ -119,7 +117,7 @@ def parse_args():
 
 def load_config_from_file(config_path):
     """从配置文件加载设置"""
-    config = configparser.ConfigParser()
+    config = configparser.ConfigParser(interpolation=None)
     config.read(config_path, encoding="utf8")
 
     common_config: dict[str, Any] = {}
@@ -154,8 +152,8 @@ def load_config_from_file(config_path):
             common_config["work_max_retries"] = 3
         if "work_redo_enabled" in common_config:
             common_config["work_redo_enabled"] = str_to_bool(common_config["work_redo_enabled"])
-        if "use_cookies" in common_config:
-            common_config["use_cookies"] = str_to_bool(common_config["use_cookies"])
+        if "work_auto_submit" in common_config:
+            common_config["work_auto_submit"] = str_to_bool(common_config["work_auto_submit"])
         if "add_learning_count" in common_config:
             common_config["add_learning_count"] = str_to_bool(common_config["add_learning_count"])
         if "target_count" in common_config:
@@ -183,7 +181,6 @@ def load_config_from_file(config_path):
 def build_config_from_args(args):
     """从命令行参数构建配置"""
     common_config = {
-        "use_cookies": args.use_cookies,
         "username": args.username,
         "password": args.password,
         "course_list": [item.strip() for item in args.list.split(",") if item.strip()] if args.list else None,
@@ -212,10 +209,8 @@ def init_chaoxing(common_config, tiku_config, config_path=None):
     """初始化超星实例"""
     username = common_config.get("username", "")
     password = common_config.get("password", "")
-    use_cookies = common_config.get("use_cookies", False)
-
     # 如果没有提供用户名密码，从命令行获取
-    if (not username or not password) and not use_cookies:
+    if not username or not password:
         username = input("请输入你的手机号, 按回车确认\n手机号:")
         password = input("请输入你的密码, 按回车确认\n密码:")
 
@@ -251,6 +246,9 @@ def init_chaoxing(common_config, tiku_config, config_path=None):
     # 是否允许自动重做(默认false: 仅检查并记录成绩, 适用于只允许作答一次的课程)
     work_redo_enabled = common_config.get("work_redo_enabled", False)
 
+    # 章节测验自动提交(默认false: 覆盖率不达标时只保存不提交)
+    work_auto_submit = common_config.get("work_auto_submit", False)
+
     # 实例化超星API
     chaoxing = Chaoxing(
         account=account,
@@ -258,6 +256,7 @@ def init_chaoxing(common_config, tiku_config, config_path=None):
         query_delay=query_delay,
         work_max_retries=work_max_retries,
         work_redo_enabled=work_redo_enabled,
+        work_auto_submit=work_auto_submit,
     )
 
     return chaoxing
@@ -347,7 +346,7 @@ class JobProcessor:
     def __init__(self, chaoxing: Chaoxing, tasks: list[ChapterTask], config: dict[str, Any]):
         """初始化任务处理器."""
         if "jobs" not in config or not config["jobs"]:
-            config["jobs"] = 4
+            config["jobs"] = 1
 
         self.chaoxing = chaoxing
         self.speed = config["speed"]
@@ -387,7 +386,16 @@ class JobProcessor:
                 logger.info("Queue shut down")
                 return
 
-            task.result = process_chapter(self.chaoxing, task.course, task.point, self.speed)
+            # 章节处理的任何异常(网络超时/接口抖动等)都按处理失败进入重试,
+            # 绝不能让 worker 线程崩溃: 线程一死剩余章节永远无人处理, 整个任务卡死
+            try:
+                task.result = process_chapter(self.chaoxing, task.course, task.point, self.speed)
+            except Exception as e:  # noqa: BLE001 - 具体异常类型不可枚举, 全部按失败重试
+                logger.warning(
+                    "任务处理异常: {} - {}: {}",
+                    task.course["title"], task.point["title"], e,
+                )
+                task.result = ChapterResult.ERROR
 
             match task.result:
                 case ChapterResult.SUCCESS:
@@ -519,18 +527,31 @@ def filter_courses(all_course, course_list):
         except Exception as e:
             raise InputFormatError("输入格式错误") from e
 
-    # 筛选需要学习的课程
+    # 筛选需要学习的课程; 条目支持 courseId 或 courseId:clazzId(Web 端精确到班级)
     course_task = []
     seen_keys = set()
     for course in all_course:
-        key = (course["courseId"], course["clazzId"])
-        if course["courseId"] in course_list and key not in seen_keys:
-            course_task.append(course)
-            seen_keys.add(key)
-    
-    # 如果没有指定课程，则学习所有课程
+        key = (str(course["courseId"]), str(course["clazzId"]))
+        for entry in course_list:
+            entry = str(entry).strip()
+            if not entry:
+                continue
+            if ":" in entry:
+                cid, clazz = entry.split(":", 1)
+                matched = key == (cid.strip(), clazz.strip())
+            else:
+                matched = key[0] == entry
+            if matched:
+                if key not in seen_keys:
+                    course_task.append(course)
+                    seen_keys.add(key)
+                break
+
+    # 指定了课程却一个都没匹配上: 必须报错, 静默回退成"学习全部课程"会刷错课
     if not course_task:
-        course_task = all_course
+        raise InputFormatError(
+            f"课程列表中未找到指定课程: {', '.join(str(c) for c in course_list)}, 请检查课程ID/班级ID"
+        )
 
     return course_task
 
@@ -571,7 +592,7 @@ def main():
         notification.init_notification()
 
         # 检查当前登录状态
-        _login_state = chaoxing.login(login_with_cookies=common_config.get("use_cookies", False))
+        _login_state = chaoxing.login()
         if not _login_state["status"]:
             raise LoginError(_login_state["msg"])
 

@@ -4,6 +4,7 @@ export interface AccountParams {
   notopen_action: 'retry' | 'continue'
   retry_interval: number
   work_redo_enabled: boolean
+  work_auto_submit: boolean
   work_max_retries: number
   add_learning_count: boolean
   target_count: number

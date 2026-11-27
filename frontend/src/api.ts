@@ -34,7 +34,7 @@ async function request<T = any>(url: string, options: RequestInit = {}): Promise
     if (res.status === 401 && !url.startsWith('/api/auth/')) {
       window.dispatchEvent(new CustomEvent('auth-expired'))
     }
-    throw new Error(data?.error || `请求失败 (${res.status})`)
+    throw new Error(data?.error || data?.msg || `请求失败 (${res.status})`)
   }
   return data as T
 }
@@ -52,8 +52,8 @@ export const api = {
 
   // 账号
   listAccounts: () => request<{ accounts: Account[] }>('/api/accounts'),
-  createAccount: (payload: { label: string; username: string; password?: string; email?: string; cookies?: string }) =>
-    post('/api/accounts', payload),
+  createAccount: (payload: { label: string; username: string; password: string; email?: string }) =>
+    post<{ ok: boolean; account?: Account }>('/api/accounts', payload),
   updateAccount: (id: string, payload: Record<string, unknown>) =>
     request(`/api/accounts/${id}`, { method: 'PUT', headers: JSON_HEADERS, body: JSON.stringify(payload) }),
   deleteAccount: (id: string) => request(`/api/accounts/${id}`, { method: 'DELETE' }),
@@ -89,12 +89,22 @@ export const api = {
     request<{ lines: Array<{ seq: number; text: string }> }>(`/api/accounts/${id}/logs/tail?limit=${limit}`),
   chapterTree: (id: string, refresh = false, withJobs = false) =>
     request<{ ok: boolean; courses?: CourseTreeInfo[]; msg?: string; error?: string }>(
-      `/api/accounts/${id}/chapter-tree${refresh ? '?refresh=1' : ''}${withJobs ? '?jobs=1' : ''}`,
+      `/api/accounts/${id}/chapter-tree${refresh || withJobs ? '?' : ''}${refresh ? 'refresh=1' : ''}${refresh && withJobs ? '&' : ''}${withJobs ? 'jobs=1' : ''}`,
     ),
   chapterJobs: (id: string, courseId: string, chapterId: string) =>
     request<{ ok: boolean; jobs?: Array<{ type: string; name: string; done: boolean }>; msg?: string; error?: string }>(
       `/api/accounts/${id}/chapter-jobs?courseId=${courseId}&chapterId=${chapterId}`,
     ),
+  jobsPreload: (id: string) =>
+    post(`/api/accounts/${id}/jobs-preload`),
+  jobsProgress: (id: string) =>
+    request<{
+      running: boolean
+      total: number
+      done: number
+      error: string | null
+      jobs?: Record<string, Array<{ type: string; name: string; done: boolean }>>
+    }>(`/api/accounts/${id}/jobs-progress`),
 
   // 设置
   getTiku: () => request<{ tiku: TikuConfig }>('/api/settings/tiku'),

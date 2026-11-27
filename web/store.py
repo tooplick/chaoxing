@@ -20,26 +20,15 @@ ACCOUNTS_DIR = os.path.join(DATA_DIR, "accounts")
 
 DEFAULT_PARAMS = {
     "speed": 1.0,
-    "jobs": 4,
+    "jobs": 1,
     "notopen_action": "retry",
     "retry_interval": 1.0,
     "work_redo_enabled": False,
+    "work_auto_submit": False,
     "work_max_retries": 3,
     "add_learning_count": False,
     "target_count": 100,
 }
-
-
-def normalize_cookies(cookie_text: str) -> str:
-    """把用户粘贴的 cookie 串规范化为 cookies.txt 的 k=v;k=v 格式."""
-    if not cookie_text:
-        return ""
-    parts = []
-    for item in cookie_text.replace("\n", ";").split(";"):
-        item = item.strip()
-        if item and "=" in item:
-            parts.append(item)
-    return ";".join(parts)
 
 
 class Store:
@@ -61,8 +50,13 @@ class Store:
         try:
             with open(path, "r", encoding="utf-8") as f:
                 return json.load(f)
-        except (json.JSONDecodeError, OSError):
-            return default
+        except json.JSONDecodeError as exc:
+            # 文件存在但已损坏: 必须报错而非返回空默认值,
+            # 否则随后的写回会把磁盘上的全部账号/设置静默清空
+            raise RuntimeError(f"{name} 已损坏, 请修复或删除该文件后重启: {exc}") from None
+        except OSError:
+            # 瞬时读失败(被杀软/备份占用)同样不能当成"没有数据"
+            raise RuntimeError(f"{name} 读取失败, 请稍后重试") from None
 
     def _write_json(self, name: str, obj) -> None:
         path = self._path(name)
@@ -85,7 +79,7 @@ class Store:
     def _save_accounts(self, accounts: list[dict]) -> None:
         self._write_json("accounts.json", {"accounts": accounts})
 
-    def create_account(self, label: str, username: str, password: str = "", cookies: str = "",
+    def create_account(self, label: str, username: str, password: str = "",
                        email: str = "") -> dict:
         account = {
             "id": uuid.uuid4().hex[:12],
@@ -103,10 +97,7 @@ class Store:
             accounts = self.list_accounts()
             accounts.append(account)
             self._save_accounts(accounts)
-        account_dir = self.account_dir(account["id"])
-        os.makedirs(account_dir, exist_ok=True)
-        if cookies:
-            self.write_cookies(account["id"], cookies)
+        self.account_dir(account["id"])
         return account
 
     def update_account(self, account_id: str, fields: dict) -> dict | None:
@@ -139,14 +130,6 @@ class Store:
         path = os.path.join(self.accounts_dir, account_id)
         os.makedirs(path, exist_ok=True)
         return path
-
-    def write_cookies(self, account_id: str, cookie_text: str) -> None:
-        normalized = normalize_cookies(cookie_text)
-        if not normalized:
-            return
-        path = os.path.join(self.account_dir(account_id), "cookies.txt")
-        with open(path, "w", encoding="utf-8") as f:
-            f.write(normalized)
 
     # ---------- 全局设置 ----------
     def get_tiku(self) -> dict:

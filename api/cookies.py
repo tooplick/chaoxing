@@ -16,8 +16,12 @@ def save_cookies(session: requests.Session):
         for k, v in session.cookies.items():
             buffer += f"{k}={v};"
         buffer = buffer.removesuffix(";")
-        with open(gc.COOKIES_PATH, "w") as f:
+        # 临时文件 + os.replace 原子替换: open(w) 先截断再写, 多进程并发时
+        # 其他进程可能恰好读到 0 字节或半截 cookie 串, 导致下次登录拿着空 cookie
+        tmp = gc.COOKIES_PATH + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
             f.write(buffer)
+        os.replace(tmp, gc.COOKIES_PATH)
 
 
 def use_cookies() -> dict:

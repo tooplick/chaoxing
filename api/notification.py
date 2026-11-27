@@ -45,7 +45,7 @@ class NotificationService(ABC):
             成功返回配置字典，失败返回None
         """
         try:
-            config = configparser.ConfigParser()
+            config = configparser.ConfigParser(interpolation=None)
             config.read(self.CONFIG_PATH, encoding="utf8")
             return config['notification']
         except (KeyError, FileNotFoundError):

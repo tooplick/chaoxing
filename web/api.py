@@ -12,6 +12,7 @@ from flask import Blueprint, Response, jsonify, request, session
 
 from web.auth import AuthManager
 from web.config_gen import ConfigError, sanitize_params, validate_tiku, write_config
+from web.jobs import JobsService
 from web.runner import PROJECT_ROOT, RunManager
 from web.store import Store
 
@@ -20,11 +21,13 @@ bp = Blueprint("api", __name__, url_prefix="/api")
 _store: Store | None = None
 _auth: AuthManager | None = None
 _runner: RunManager | None = None
+_jobs: JobsService | None = None
 
 
 def init_deps(store: Store, auth: AuthManager, runner: RunManager) -> None:
-    global _store, _auth, _runner
+    global _store, _auth, _runner, _jobs
     _store, _auth, _runner = store, auth, runner
+    _jobs = JobsService(store)
 
 
 # ---------- 鉴权门 ----------
@@ -42,6 +45,24 @@ def handle_config_error(exc):
     return jsonify({"error": str(exc)}), 400
 
 
+@bp.errorhandler(ValueError)
+def handle_value_error(exc):
+    # sanitize_params 等入口的裸 ValueError/TypeError 兜底为 400, 而不是 500 HTML
+    return jsonify({"error": str(exc) or "参数错误"}), 400
+
+
+@bp.errorhandler(RuntimeError)
+def handle_runtime_error(exc):
+    # _run_cli 超时/查询失败等, 以 JSON 返回让前端能展示 message
+    return jsonify({"error": str(exc)}), 500
+
+
+@bp.errorhandler(PermissionError)
+def handle_permission_error(exc):
+    # 并发 setup 时第二个请求的竞态兜底
+    return jsonify({"error": str(exc)}), 400
+
+
 # ---------- 管理员认证 ----------
 @bp.get("/auth/state")
 def auth_state():
@@ -55,7 +76,7 @@ def auth_setup():
     password = (request.get_json(silent=True) or {}).get("password", "")
     try:
         _auth.setup(password)
-    except ValueError as exc:
+    except (ValueError, PermissionError) as exc:
         return jsonify({"error": str(exc)}), 400
     session["admin"] = True
     session.permanent = True
@@ -105,7 +126,6 @@ def create_account():
         label=str(data.get("label", "")),
         username=username,
         password=str(data.get("password", "") or ""),
-        cookies=str(data.get("cookies", "") or ""),
         email=email,
     )
     return jsonify({"ok": True, "account": account})
@@ -120,6 +140,11 @@ def update_account(account_id):
     for key in ("label", "username", "password", "email", "course_ids"):
         if key in data and data[key] is not None:
             fields[key] = data[key]
+    if "course_ids" in fields:
+        ids = fields["course_ids"]
+        if not isinstance(ids, list) or not all(isinstance(c, str) and c.strip() for c in ids):
+            return jsonify({"error": "course_ids 需为课程ID字符串列表"}), 400
+        fields["course_ids"] = [c.strip() for c in ids]
     if "email" in fields:
         email = str(fields["email"]).strip()
         if email and "@" not in email:
@@ -129,8 +154,6 @@ def update_account(account_id):
         fields["params"] = {**(_store.get_account(account_id).get("params") or {}),
                             **sanitize_params(data["params"])}
     account = _store.update_account(account_id, fields)
-    if data.get("cookies"):
-        _store.write_cookies(account_id, str(data["cookies"]))
     return jsonify({"ok": True, "account": account})
 
 
@@ -227,6 +250,22 @@ def account_courses(account_id):
 
 
 # ---------- 任务运行 ----------
+def _course_args_from_cache(account_id: str, course_ids: list[str]) -> list[str]:
+    """从账号的课程缓存拼 courseId:clazzId:cpi; 缓存缺失时返回空, 由调用方降级."""
+    cache_file = os.path.join(_store.account_dir(account_id), "courses.json")
+    wanted = set(course_ids)
+    args: list[str] = []
+    try:
+        with open(cache_file, "r", encoding="utf-8") as f:
+            cached = json.load(f)
+        for meta in cached.get("courses", []):
+            if str(meta.get("courseId")) in wanted:
+                args.append(f"{meta['courseId']}:{meta['clazzId']}:{meta['cpi']}")
+    except (OSError, json.JSONDecodeError, KeyError):
+        return []
+    return args
+
+
 @bp.post("/accounts/<account_id>/start")
 def start_task(account_id):
     account = _store.get_account(account_id)
@@ -246,30 +285,38 @@ def start_task(account_id):
     providers = validate_tiku(tiku)  # ConfigError -> 400 (含 TikuManual 拒绝)
 
     if not account.get("password"):
-        cookies_path = os.path.join(_store.account_dir(account_id), "cookies.txt")
-        if not (os.path.exists(cookies_path) and os.path.getsize(cookies_path) > 0):
-            return jsonify({"error": "该账号未配置密码, 也无可用 cookies"}), 400
+        return jsonify({"error": "该账号未配置密码, 无法登录"}), 400
+
+    # 前端未带回 id:clazz:cpi 时(如「全部启动」), 从课程缓存补齐, 保证进度条可用
+    chapters_courses = [str(c).strip() for c in data.get("chapters_courses", []) if str(c).strip()]
+    if not chapters_courses:
+        chapters_courses = _course_args_from_cache(account_id, course_ids)
 
     account_dir = _store.account_dir(account_id)
     config_path = os.path.join(account_dir, "config.ini")
-    write_config(config_path, account, course_ids, params, tiku, _store.get_notification())
+    # course_list 写 courseId:clazzId, 让子进程精确匹配用户勾选的班级(同名课程多班级时)
+    config_course_ids = [":".join(c.split(":")[:2]) for c in chapters_courses] or course_ids
+    write_config(config_path, account, config_course_ids, params, tiku, _store.get_notification())
     # 大模型连通性检查已前移到刷课对话框的「检查题库」按钮, 启动流程不再阻塞
 
-    # 章节总数用于进度百分比, 前端从课程列表带回 id:clazz:cpi; 失败仅降级为无百分比
+    # 章节总数用于进度百分比; 查询失败仅降级为无百分比, 不阻塞启动
     total = None
-    chapters_courses = [str(c).strip() for c in data.get("chapters_courses", []) if str(c).strip()]
     if chapters_courses:
         try:
             plan = _run_cli(
                 ["chapters", "--config", config_path, "--courses", ",".join(chapters_courses)],
-                account_dir, timeout=60,
+                account_dir, timeout=120,
             )
             if plan.get("ok"):
                 total = plan.get("total")
         except RuntimeError:
             total = None
 
-    _runner.start(account_id, config_path, account_dir, total=total)
+    try:
+        _runner.start(account_id, config_path, account_dir, total=total)
+    except RuntimeError as exc:
+        # is_running 检查与 start 之间仍有窗口, 双击/并发启动在此收敛为 409
+        return jsonify({"error": str(exc)}), 409
 
     # 记住本次课程选择; 参数按需保存为账号默认
     updates = {"course_ids": course_ids}
@@ -309,15 +356,18 @@ def restart_task(account_id):
     validate_tiku(tiku)
 
     if not account.get("password"):
-        cookies_path = os.path.join(_store.account_dir(account_id), "cookies.txt")
-        if not (os.path.exists(cookies_path) and os.path.getsize(cookies_path) > 0):
-            return jsonify({"error": "该账号未配置密码, 也无可用 cookies"}), 400
+        return jsonify({"error": "该账号未配置密码, 无法登录"}), 400
 
+    chapters_courses = _course_args_from_cache(account_id, course_ids)
     account_dir = _store.account_dir(account_id)
     config_path = os.path.join(account_dir, "config.ini")
-    write_config(config_path, account, course_ids, params, tiku, _store.get_notification())
+    config_course_ids = [":".join(c.split(":")[:2]) for c in chapters_courses] or course_ids
+    write_config(config_path, account, config_course_ids, params, tiku, _store.get_notification())
     # 重启跳过大模型预检: 首次启动时已校验过, 中途重启不应被阻塞
-    _runner.start(account_id, config_path, account_dir, total=None)
+    try:
+        _runner.start(account_id, config_path, account_dir, total=_runner.last_total(account_id))
+    except RuntimeError as exc:
+        return jsonify({"error": str(exc)}), 409
     return jsonify({"ok": True})
 
 
@@ -524,7 +574,7 @@ def chapter_tree(account_id):
     cli_args = ["chapter-tree", "--config", config_path, "--courses", ",".join(course_args)]
     if with_jobs:
         cli_args.append("--with-jobs")
-    result = _run_cli(cli_args, account_dir, timeout=300 if with_jobs else 120)
+    result = _run_cli(cli_args, account_dir, timeout=600 if with_jobs else 120)
     if result.get("ok"):
         for course in result.get("courses", []):
             course["title"] = course_titles.get(course.get("courseId"), "")
@@ -571,17 +621,47 @@ def chapter_jobs(account_id):
     if not course_arg:
         return jsonify({"error": "课程缓存中没有该课程"}), 400
 
-    account_dir = _store.account_dir(account_id)
-    config_path = os.path.join(account_dir, "login-test.ini")
-    write_config(config_path, account, [], dict(account.get("params") or {}), {}, {})
-    result = _run_cli(
-        ["chapter-jobs", "--config", config_path, "--course", course_arg, "--chapter-id", chapter_id],
-        account_dir, timeout=90,
-    )
-    if result.get("ok"):
+    # 进程内已登录会话直查(~1s), 免去查询子进程的登录开销(~10s)
+    try:
+        jobs = _jobs.fetch_one(account, course_arg, chapter_id)
+        result = {"ok": True, "jobs": jobs}
         _chapter_jobs_cache[cache_key] = (time.time(), result)
-    status = 200 if result.get("ok") else 400
-    return jsonify(result), status
+        return jsonify(result)
+    except Exception:  # noqa: BLE001 - 会话不可用时回退到查询子进程
+        account_dir = _store.account_dir(account_id)
+        config_path = os.path.join(account_dir, "login-test.ini")
+        write_config(config_path, account, [], dict(account.get("params") or {}), {}, {})
+        result = _run_cli(
+            ["chapter-jobs", "--config", config_path, "--course", course_arg, "--chapter-id", chapter_id],
+            account_dir, timeout=90,
+        )
+        if result.get("ok"):
+            _chapter_jobs_cache[cache_key] = (time.time(), result)
+        status = 200 if result.get("ok") else 400
+        return jsonify(result), status
+
+
+@bp.post("/accounts/<account_id>/jobs-preload")
+def jobs_preload(account_id):
+    """后台预取全部章节任务点(未完成章节优先), 前端轮询 jobs-progress 渐进合并."""
+    account = _store.get_account(account_id)
+    if not account:
+        return jsonify({"error": "账号不存在"}), 404
+
+    course_ids = [str(c) for c in (account.get("course_ids") or [])]
+    course_args = _course_args_from_cache(account_id, course_ids)
+    if not course_args:
+        return jsonify({"error": "课程列表为空, 请先打开一次刷课对话框加载课程"}), 400
+    # worker 自行拉取章节列表, 不依赖章节树缓存(服务重启后也能直接预取)
+    return jsonify(_jobs.preload_courses(account, course_args))
+
+
+@bp.get("/accounts/<account_id>/jobs-progress")
+def jobs_progress(account_id):
+    """预取进度快照: {running, total, done, jobs: {chapterId: [...]}, error}."""
+    if not _store.get_account(account_id):
+        return jsonify({"error": "账号不存在"}), 404
+    return jsonify(_jobs.progress(account_id))
 
 
 # 人脸扫码轮询令牌: {account_id: status_tokens}

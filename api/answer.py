@@ -209,7 +209,7 @@ class Tiku(ABC):
         从默认配置文件查询配置, 如果未能查到, 停用题库
         """
         try:
-            config = configparser.ConfigParser()
+            config = configparser.ConfigParser(interpolation=None)
             config.read(self._config_path, encoding="utf8")
             return config['tiku']
         except (KeyError, FileNotFoundError):
@@ -366,7 +366,7 @@ class Tiku(ABC):
         if not conf:
             # 尝试从默认配置文件加载
             try:
-                config_parser = configparser.ConfigParser()
+                config_parser = configparser.ConfigParser(interpolation=None)
                 config_parser.read(path, encoding="utf8")
                 conf = config_parser['tiku']
             except (KeyError, FileNotFoundError):

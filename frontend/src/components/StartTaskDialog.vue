@@ -136,6 +136,8 @@ async function loadCourses(refresh = false) {
     await restoreSelection()
   } catch (err: any) {
     loadError.value = err.message ?? '获取课程失败'
+    // 拉取失败清空残留课程, 防止展示/勾选上一个账号的课程
+    courses.value = []
   } finally {
     loading.value = false
   }
@@ -144,10 +146,11 @@ async function loadCourses(refresh = false) {
 function defaultParams(): AccountParams {
   return {
     speed: 1,
-    jobs: 4,
+    jobs: 1,
     notopen_action: 'retry',
     retry_interval: 1,
     work_redo_enabled: false,
+    work_auto_submit: false,
     work_max_retries: 3,
     add_learning_count: false,
     target_count: 100,
@@ -156,7 +159,10 @@ function defaultParams(): AccountParams {
 
 watch(visible, (open) => {
   if (!open || !props.account) return
+  // 打开时重置课程列表, 避免残留上一个账号的课程被跨账号勾选启动
+  courses.value = []
   selected.value = []
+  loadError.value = ''
   params.value = { ...defaultParams(), ...props.account.params }
   loadCourses()
 })

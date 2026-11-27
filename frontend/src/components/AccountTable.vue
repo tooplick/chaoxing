@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { nextTick, ref } from 'vue'
+import { nextTick, onBeforeUnmount, ref } from 'vue'
 import { ElTooltip } from 'element-plus'
 import {
   CaretRight, SwitchButton, RefreshRight, Document, EditPen, Delete, Camera, Refresh,
@@ -20,6 +20,13 @@ defineEmits<{
 }>()
 
 const { statusOf } = useAccounts()
+
+onBeforeUnmount(() => {
+  for (const id of Object.keys(jobsTimers)) {
+    clearInterval(jobsTimers[id])
+    delete jobsTimers[id]
+  }
+})
 
 /** 展开状态自管理 */
 const expandedIds = ref<Set<string>>(new Set())
@@ -54,7 +61,7 @@ const avatarColors: Record<RunState, string> = {
 
 function percent(st: { completed?: number; total?: number | null }) {
   if (!st.total) return 0
-  return Math.round(((st.completed ?? 0) / st.total) * 100)
+  return Math.min(100, Math.round(((st.completed ?? 0) / st.total) * 100))
 }
 
 /** 动态行: 运行中→课程·章节·视频; 出错→错误摘要; 其余→课程数 */
@@ -91,6 +98,8 @@ interface CourseTree {
 /** 展开行的章节树数据 */
 const treeData = ref<Record<string, CourseTree[]>>({})
 const treeLoading = ref<Record<string, boolean>>({})
+/** 章节树加载失败的错误信息(失败不缓存数据, 不影响下次重试) */
+const treeError = ref<Record<string, string>>({})
 /** 课程分组展开状态: 全部章节完成的课程默认收起 */
 const courseOpen = ref<Record<string, boolean>>({})
 
@@ -110,8 +119,9 @@ function toggleCourse(accountId: string, courseId: string) {
   courseOpen.value = { ...courseOpen.value, [key]: !courseOpen.value[key] }
 }
 /** 全量任务点是否已合并(合并后章节点击为本地展开) */
-const jobsLoaded = ref<Record<string, boolean>>({})
-const jobsLoading = ref<Record<string, boolean>>({})
+/** 任务点异步预取状态: 后台渐进抓取, 前端每2秒轮询合并, 不整树阻塞 */
+const jobsStream = ref<Record<string, { running: boolean; done: number; total: number; error: string | null }>>({})
+const jobsTimers: Record<string, ReturnType<typeof setInterval> | undefined> = {}
 
 /** 保存/还原章节树滚动位置: 刷新重建 DOM 后不跳回顶部 */
 function saveScroll(accountId: string): number {
@@ -129,7 +139,7 @@ function restoreScroll(accountId: string, top: number) {
 async function loadTree(accountId: string, refresh = false) {
   if (treeLoading.value[accountId]) return
   if (!refresh && treeData.value[accountId]) {
-    if (!jobsLoaded.value[accountId]) loadJobs(accountId)
+    startJobsStream(accountId)
     return
   }
   treeLoading.value = { ...treeLoading.value, [accountId]: true }
@@ -137,37 +147,75 @@ async function loadTree(accountId: string, refresh = false) {
   try {
     const res = await api.chapterTree(accountId, refresh)
     treeData.value = { ...treeData.value, [accountId]: res.courses ?? [] }
+    const { [accountId]: _omit, ...rest } = treeError.value
+    treeError.value = rest
     initCourseOpen(accountId, res.courses ?? [])
     restoreScroll(accountId, scrollTop)
     // 手动刷新不触发自动定位, 保持用户当前滚动位置
     if (!refresh) locateCurrentChapter(accountId)
-    if (refresh) jobsLoaded.value = { ...jobsLoaded.value, [accountId]: false }
-    loadJobs(accountId, refresh)
-  } catch {
-    treeData.value = { ...treeData.value, [accountId]: [] }
+    startJobsStream(accountId)
+  } catch (e) {
+    // 保留已有数据, 仅记录错误(不缓存失败结果, 下次展开可重试)
+    treeError.value = {
+      ...treeError.value,
+      [accountId]: e instanceof Error ? e.message : '章节树加载失败',
+    }
   } finally {
     treeLoading.value = { ...treeLoading.value, [accountId]: false }
   }
 }
 
-/** 后台拉取带任务点的全量树并合并, 完成后所有章节本地展开 */
-async function loadJobs(accountId: string, refresh = false) {
-  if (!refresh && (jobsLoading.value[accountId] || jobsLoaded.value[accountId])) return
-  jobsLoading.value = { ...jobsLoading.value, [accountId]: true }
-  const scrollTop = saveScroll(accountId)
+/** 发起后台任务点预取并开始轮询合并; 已在轮询则不重复发起 */
+async function startJobsStream(accountId: string) {
+  if (jobsTimers[accountId]) return
+  jobsStream.value = { ...jobsStream.value, [accountId]: { running: true, done: 0, total: 0, error: null } }
   try {
-    const res = await api.chapterTree(accountId, refresh, true)
-    if (res.courses?.length) {
-      treeData.value = { ...treeData.value, [accountId]: res.courses }
-      initCourseOpen(accountId, res.courses)
-      jobsLoaded.value = { ...jobsLoaded.value, [accountId]: true }
-      restoreScroll(accountId, scrollTop)
-      if (!refresh) locateCurrentChapter(accountId)
+    await api.jobsPreload(accountId)
+  } catch (err: any) {
+    jobsStream.value = {
+      ...jobsStream.value,
+      [accountId]: { running: false, done: 0, total: 0, error: err.message ?? '任务点加载失败' },
     }
-  } catch {
-    // 全量失败时保留纯树, 章节点击回退单章请求
-  } finally {
-    jobsLoading.value = { ...jobsLoading.value, [accountId]: false }
+    return
+  }
+  const timer = setInterval(async () => {
+    let st
+    try {
+      st = await api.jobsProgress(accountId)
+    } catch {
+      return // 单次轮询失败不终止, 下个周期重试
+    }
+    mergeJobs(accountId, st.jobs ?? {})
+    jobsStream.value = {
+      ...jobsStream.value,
+      [accountId]: { running: !!st.running, done: st.done ?? 0, total: st.total ?? 0, error: st.error ?? null },
+    }
+    if (!st.running) {
+      clearInterval(timer)
+      delete jobsTimers[accountId]
+    }
+  }, 2000)
+  jobsTimers[accountId] = timer
+}
+
+/** 把渐进到达的任务点合并进章节树 */
+function mergeJobs(accountId: string, jobsByChapter: Record<string, JobNode[]>) {
+  const courses = treeData.value[accountId]
+  if (!courses?.length || !Object.keys(jobsByChapter).length) return
+  let changed = false
+  const next = courses.map((course) => ({
+    ...course,
+    chapters: course.chapters.map((ch) => {
+      const jobs = jobsByChapter[ch.id]
+      if (jobs && ch.jobs !== jobs) {
+        changed = true
+        return { ...ch, jobs }
+      }
+      return ch
+    }),
+  }))
+  if (changed) {
+    treeData.value = { ...treeData.value, [accountId]: next }
   }
 }
 
@@ -195,7 +243,7 @@ async function toggleChapter(accountId: string, courseId: string, chapter: Chapt
   const key = `${accountId}/${chapter.id}`
   const opening = !chapterOpen.value[key]
   chapterOpen.value = { ...chapterOpen.value, [key]: opening }
-  // 全量任务点已合并时直接本地展开
+  // 任务点已在本地(异步预取合并过)时直接展开
   if (chapter.jobs) return
   if (!opening || chapterJobs.value[key] || chapterLoading.value[key]) return
   chapterLoading.value = { ...chapterLoading.value, [key]: true }
@@ -319,14 +367,15 @@ function playingVideo(accountId: string, jobName: string) {
           <div class="detail-title" style="display: flex; align-items: center; gap: 8px">
             章节进度
             <el-button size="small" :icon="Refresh" circle :loading="treeLoading[account.id]" @click="loadTree(account.id, true)" />
-            <span class="muted">
-              {{ jobsLoading[account.id] ? '任务点批量加载中, 完成后章节即点即开...' : '绿色已完成 · 高亮为当前章节 · 点章节看任务点' }}
-            </span>
           </div>
           <!-- v-loading 放在不滚动的外层, spinner 固定在可视区不随内容滚动 -->
           <div class="tree-wrap" v-loading="treeLoading[account.id]">
             <div class="tree-box" :data-account="account.id">
-            <div v-if="!(treeData[account.id]?.length)" class="muted" style="padding: 12px">
+            <div v-if="treeError[account.id]" style="padding: 12px; display: flex; align-items: center; gap: 8px">
+              <span style="color: #f56c6c; font-size: 12px">{{ treeError[account.id] }}</span>
+              <el-button size="small" :loading="treeLoading[account.id]" @click="loadTree(account.id, true)">重试</el-button>
+            </div>
+            <div v-else-if="!(treeData[account.id]?.length)" class="muted" style="padding: 12px">
               {{ account.course_ids?.length ? '正在加载章节树...' : '该账号还没有发起过刷课（无课程记忆）' }}
             </div>
             <div v-for="course in treeData[account.id] ?? []" :key="course.courseId" class="course-block">
@@ -348,7 +397,11 @@ function playingVideo(accountId: string, jobName: string) {
                   <span v-if="ch.title === statusOf(account.id).current_chapter" class="current-tag">刷这里</span>
                 </div>
                 <div v-if="chapterOpen[`${account.id}/${ch.id}`]" class="jobs-box">
-                  <div v-if="chapterLoading[`${account.id}/${ch.id}`]" class="muted" style="padding: 2px 0 2px 40px">加载任务点...</div>
+                  <div
+                    v-if="chapterLoading[`${account.id}/${ch.id}`]"
+                    class="muted"
+                    style="padding: 2px 0 2px 40px"
+                  >…</div>
                   <template v-else-if="(ch.jobs ?? chapterJobs[`${account.id}/${ch.id}`])?.length">
                     <div
                       v-for="(job, ji) in ch.jobs ?? chapterJobs[`${account.id}/${ch.id}`]"
@@ -380,7 +433,7 @@ function playingVideo(accountId: string, jobName: string) {
           </div>
         </div>
 
-        <div v-if="statusOf(account.id).videos?.length" class="detail-card">
+        <div v-if="statusOf(account.id).state === 'running' && statusOf(account.id).videos?.length" class="detail-card">
           <div class="detail-title">正在观看</div>
           <div v-for="video in statusOf(account.id).videos" :key="video.name" class="detail-video">
             <span class="video-name" :title="video.name">{{ video.name }}</span>

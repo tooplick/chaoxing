@@ -22,7 +22,6 @@ const form = reactive({
   username: '',
   password: '',
   email: '',
-  cookies: '',
 })
 const params = ref<AccountParams>({ ...defaultParams() })
 const saving = ref(false)
@@ -32,10 +31,11 @@ const testResult = ref('')
 function defaultParams(): AccountParams {
   return {
     speed: 1,
-    jobs: 4,
+    jobs: 1,
     notopen_action: 'retry',
     retry_interval: 1,
     work_redo_enabled: false,
+    work_auto_submit: false,
     work_max_retries: 3,
     add_learning_count: false,
     target_count: 100,
@@ -50,26 +50,25 @@ watch(visible, (open) => {
     form.username = props.account.username
     form.password = props.account.password
     form.email = props.account.email ?? ''
-    form.cookies = ''
     params.value = { ...defaultParams(), ...props.account.params }
   } else {
-    Object.assign(form, { label: '', username: '', password: '', email: '', cookies: '' })
+    Object.assign(form, { label: '', username: '', password: '', email: '' })
     params.value = defaultParams()
   }
 })
 
-async function save() {
+async function save(closeDrawer = true): Promise<boolean> {
   if (!form.username.trim()) {
     ElMessage.warning('手机号不能为空')
-    return
+    return false
   }
-  if (!isEdit.value && !form.password.trim() && !form.cookies.trim()) {
-    ElMessage.warning('请填写密码, 或粘贴 cookie 串')
-    return
+  if (!isEdit.value && !form.password.trim()) {
+    ElMessage.warning('请填写密码')
+    return false
   }
   if (form.email.trim() && !form.email.includes('@')) {
     ElMessage.warning('邮箱格式无效')
-    return
+    return false
   }
   saving.value = true
   try {
@@ -80,26 +79,25 @@ async function save() {
         password: form.password.trim(),
         email: form.email.trim(),
         params: params.value,
-        ...(form.cookies.trim() ? { cookies: form.cookies.trim() } : {}),
       })
     } else {
-      await api.createAccount({
+      const res = await api.createAccount({
         label: form.label.trim() || form.username.trim(),
         username: form.username.trim(),
         password: form.password.trim(),
         email: form.email.trim(),
-        cookies: form.cookies.trim(),
       })
-      // 新账号保存默认参数
-      const list = await api.listAccounts()
-      const created = list.accounts.find((a) => a.username === form.username.trim())
-      if (created) await api.updateAccount(created.id, { params: params.value })
+      // 直接用响应里返回的新账号 id 写参数, 避免同手机号旧账号导致写错
+      if (res?.account?.id) await api.updateAccount(res.account.id, { params: params.value })
     }
     ElMessage.success('已保存')
-    visible.value = false
+    // 保存并测试时不先关抽屉, 否则测试结果看不到
+    if (closeDrawer) visible.value = false
     emit('saved')
+    return true
   } catch (err: any) {
     ElMessage.error(err.message ?? '保存失败')
+    return false
   } finally {
     saving.value = false
   }
@@ -107,12 +105,14 @@ async function save() {
 
 /** 保存后立即验证账号可登录(独立子进程真实登录一次) */
 async function saveAndTest() {
-  await save()
-  if (!props.account) return
+  // 不关抽屉, 让测试结果展示在抽屉内
+  if (!(await save(false))) return
+  const id = props.account?.id
+  if (!id) return
   testing.value = true
   testResult.value = '正在测试登录...'
   try {
-    const res = await api.testAccount(props.account.id)
+    const res = await api.testAccount(id)
     testResult.value = res.ok ? `登录成功: ${res.name || '未知姓名'}` : `登录失败: ${res.msg}`
   } catch (err: any) {
     testResult.value = `登录失败: ${err.message}`
@@ -140,14 +140,6 @@ async function saveAndTest() {
       </el-form-item>
       <el-form-item label="邮箱">
         <el-input v-model="form.email" placeholder="可选: 接收任务完成/人脸拦截通知" />
-      </el-form-item>
-      <el-form-item label="Cookie">
-        <el-input
-          v-model="form.cookies"
-          type="textarea"
-          :rows="2"
-          placeholder="可选: 粘贴 cookie 串 (k=v;k=v), 用于代替密码登录; 留空不修改"
-        />
       </el-form-item>
     </el-form>
 

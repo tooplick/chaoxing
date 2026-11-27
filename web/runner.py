@@ -69,6 +69,21 @@ class AccountRun:
         self.failed = 0
         self.total: int | None = None
 
+    def release_job(self) -> None:
+        """释放 Windows Job Object 句柄; 持引用不等于关闭, 不释放会随重启次数累积泄漏."""
+        if self._job is None:
+            return
+        job, self._job = self._job, None
+        try:
+            import ctypes
+
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            # 与 _assign_kill_on_close_job 同理: 必须声明原型, 否则 64 位句柄会被截断
+            kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+            kernel32.CloseHandle(job)
+        except OSError:
+            pass
+
     def append(self, text: str) -> None:
         with self.lock:
             self.seq += 1
@@ -80,7 +95,7 @@ class AccountRun:
 
     def snapshot(self) -> dict:
         with self.lock:
-            # 按更新时间倒序取最近活跃的几个视频
+            # 按更新时间倒序取最近活跃的几个视频(终态后前端按 state 过滤不再展示)
             names_by_update = sorted(
                 self.video_progress, key=lambda n: self.video_progress[n]["updated"], reverse=True
             )
@@ -160,6 +175,8 @@ class RunManager:
     def __init__(self, store: Store):
         self._store = store
         self._runs: dict[str, AccountRun] = {}
+        # 最近一次启动时的章节总数, 重启任务时复用, 进度条不因重启消失
+        self._last_totals: dict[str, int] = {}
         self._lock = threading.Lock()
 
     # ---------- 对外查询 ----------
@@ -176,6 +193,10 @@ class RunManager:
             return any(r.state in ("starting", "running") for r in self._runs.values())
 
     # ---------- 启动/停止 ----------
+    def last_total(self, account_id: str) -> int | None:
+        with self._lock:
+            return self._last_totals.get(account_id)
+
     def start(self, account_id: str, config_path: str, work_dir: str,
                total: int | None = None) -> AccountRun:
         # 检查与注册必须在同一把锁内, 否则并发启动(如双击重启)会 spawn 出两个进程
@@ -187,10 +208,25 @@ class RunManager:
             run = AccountRun(account_id)
             run.total = total
             run.process, run._job = self._spawn(config_path, work_dir)
+            if total is not None:
+                self._last_totals[account_id] = total
+            if existing is not None:
+                existing.release_job()
             self._runs[account_id] = run
-        threading.Thread(
-            target=self._watch, args=(run,), daemon=True, name=f"run-{account_id}"
-        ).start()
+        try:
+            threading.Thread(
+                target=self._watch, args=(run,), daemon=True, name=f"run-{account_id}"
+            ).start()
+        except RuntimeError:
+            # 线程没起来就没人读管道: 立即回收子进程, 否则状态永远停在 starting
+            run.release_job()
+            try:
+                run.process.terminate()
+            except OSError:
+                pass
+            with self._lock:
+                self._runs.pop(account_id, None)
+            raise RuntimeError("无法启动任务监控线程, 请稍后重试") from None
         return run
 
     def _ensure_resources(self, work_dir: str) -> None:
@@ -383,6 +419,7 @@ class RunManager:
                 if not run.error:
                     run.error = f"状态机异常: 非法终态 {run.state}"
             run.append(f"[Web] 运行结束: {run.state}" + (f" ({run.error})" if run.error else ""))
+            run.release_job()
             self._notify_finished_by_email(run)
 
     def _notify_finished_by_email(self, run: AccountRun) -> None:

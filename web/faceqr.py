@@ -40,7 +40,8 @@ def parse_hidden(html: str, field_id: str) -> str:
 
 def has_face_demand(study_html: str) -> bool:
     """studentstudy 页是否存在待完成的人脸采集(videoCaptureGetQrStatuse=1)."""
-    return bool(re.search(r'id="videoCaptureGetQrStatuse"[^>]*value="1"', study_html))
+    # 服务端两种属性顺序都会出现, 复用 parse_hidden 的双序兼容, 避免漏判
+    return parse_hidden(study_html, "videoCaptureGetQrStatuse") == "1"
 
 
 def has_face_markers(study_html: str) -> bool:

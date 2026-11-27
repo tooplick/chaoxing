@@ -35,7 +35,6 @@ defineEmits<{ (e: 'update:params', value: AccountParams): void }>()
         :max="16"
         @update:model-value="(v: any) => $emit('update:params', { ...params, jobs: Number(v) })"
       />
-      <span class="muted" style="margin-left: 10px">同 IP 多账号时建议保守设置</span>
     </el-form-item>
 
     <el-form-item label="关闭任务点处理">
@@ -73,6 +72,14 @@ defineEmits<{ (e: 'update:params', value: AccountParams): void }>()
         @update:model-value="(v: any) => $emit('update:params', { ...params, work_max_retries: Number(v) })"
       />
       <span class="muted" style="margin-left: 10px">仅允许作答一次的课程请保持关闭</span>
+    </el-form-item>
+
+    <el-form-item label="章节测验自动提交">
+      <el-switch
+        :model-value="params.work_auto_submit"
+        @update:model-value="(v: any) => $emit('update:params', { ...params, work_auto_submit: !!v })"
+      />
+      <span class="muted" style="margin-left: 10px">答完即提交, 忽略题库覆盖率阈值</span>
     </el-form-item>
 
     <el-form-item label="增加章节学习次数">

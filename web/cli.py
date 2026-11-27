@@ -22,28 +22,21 @@ def _emit(obj: dict, ok: bool = True) -> None:
 
 
 def _login(config_path: str):
-    """cookies 优先登录, 失效自动回退账密; 返回 (chaoxing, 结果dict)."""
+    """账密登录, 登录成功后 cookie 由 api.cookies 落盘复用; 返回 (chaoxing, 结果dict)."""
     from api.base import Account, Chaoxing
 
-    parser = configparser.ConfigParser()
+    parser = configparser.ConfigParser(interpolation=None)
     parser.read(config_path, encoding="utf8")
     common = parser["common"] if parser.has_section("common") else {}
     username = common.get("username", "").strip()
     password = common.get("password", "").strip()
 
-    import os
-
-    has_cookies = os.path.exists("cookies.txt") and os.path.getsize("cookies.txt") > 0
-    if not password and not has_cookies:
-        return None, {"status": False, "msg": "未配置密码, 且账号目录下没有可用 cookies"}
+    if not password:
+        return None, {"status": False, "msg": "账号未配置密码"}
 
     account = Account(username, password)
     chaoxing = Chaoxing(account=account)
-    if has_cookies:
-        result = chaoxing.login(login_with_cookies=True)
-    else:
-        result = chaoxing.login(login_with_cookies=False)
-    return chaoxing, result
+    return chaoxing, chaoxing.login()
 
 
 def cmd_login_test(args) -> None:
@@ -61,11 +54,19 @@ def cmd_login_test(args) -> None:
 
 def _thread_session(template) -> "requests.Session":
     """基于现有会话 cookies 构造线程独立的 Session(requests.Session 非线程安全)."""
+    import functools
+
     import requests
+    from requests.adapters import HTTPAdapter
 
     from api.config import GlobalConst as gc
 
     sess = requests.Session()
+    # 与 api.base.SessionManager 保持一致: 默认超时 + 有限重试, 否则单请求挂起会拖死整个子进程
+    adapter = HTTPAdapter(max_retries=3)
+    sess.mount("https://", adapter)
+    sess.mount("http://", adapter)
+    sess.request = functools.partial(sess.request, timeout=30)
     sess.headers.update(gc.HEADERS)
     sess.cookies.update(template.cookies.get_dict())
     return sess
@@ -123,8 +124,6 @@ def cmd_courses(args) -> None:
 
 
 def cmd_chapters(args) -> None:
-    from concurrent.futures import ThreadPoolExecutor
-
     from api.base import SessionManager
 
     chaoxing, result = _login(args.config)
@@ -135,25 +134,40 @@ def cmd_chapters(args) -> None:
     items = [item.strip() for item in args.courses.split(",") if item.strip()]
 
     def count_chapters(item):
+        """串行抓取: 并发会被服务端返回降级页(见 cmd_face_config 实测注释), 分母会静默偏小."""
+        import time
+
+        from api.decode import decode_course_point
+
         course_id, clazz_id, cpi = (item.split(":") + ["", ""])[:3]
         sess = _thread_session(SessionManager.get_session())
         url = (
             "https://mooc2-ans.chaoxing.com/mooc2-ans/mycourse/studentcourse"
             f"?courseid={course_id}&clazzid={clazz_id}&cpi={cpi}&ut=s"
         )
-        from api.decode import decode_course_point
+        last_err = None
+        for attempt in range(2):
+            try:
+                points = decode_course_point(sess.get(url).text).get("points", [])
+                if points:
+                    return len(points)
+                last_err = f"课程 {course_id} 章节列表为空(疑似降级页), 第 {attempt + 1} 次"
+            except Exception as exc:  # noqa: BLE001 - 单课失败重试一次, 再失败则报错
+                last_err = f"课程 {course_id} 章节读取异常: {exc}"
+            time.sleep(1.0)
+        raise RuntimeError(last_err or f"课程 {course_id} 章节读取失败")
 
-        return len(decode_course_point(sess.get(url).text).get("points", []))
-
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        total = sum(pool.map(count_chapters, items))
+    # total 是进度条分母: 宁可报错让启动降级为无百分比, 也不能静默返回偏小的值
+    total = 0
+    for item in items:
+        total += count_chapters(item)
     _emit({"ok": True, "total": total})
 
 
 def cmd_llm_check(args) -> None:
     from api.answer import Tiku
 
-    parser = configparser.ConfigParser()
+    parser = configparser.ConfigParser(interpolation=None)
     parser.read(args.config, encoding="utf8")
     if not parser.has_section("tiku") or not parser.get("tiku", "provider", fallback="").strip():
         _emit({"ok": True, "msg": "未配置题库, 跳过检查"})
@@ -170,15 +184,20 @@ def cmd_llm_check(args) -> None:
 
 def _llm_client_params(args) -> tuple[str, str, str] | None:
     """从配置的题库链中解析大模型接入参数: (endpoint, key, proxy); 非大模型题库返回 None."""
-    parser = configparser.ConfigParser()
+    parser = configparser.ConfigParser(interpolation=None)
     parser.read(args.config, encoding="utf8")
     tiku = dict(parser.items("tiku")) if parser.has_section("tiku") else {}
     providers = [p.strip() for p in tiku.get("provider", "").split(",") if p.strip()]
-    if "AI" in providers:
-        return tiku.get("endpoint", ""), tiku.get("key", ""), tiku.get("http_proxy", "")
-    if "SiliconFlow" in providers:
-        endpoint = tiku.get("siliconflow_endpoint", "") or "https://api.siliconflow.cn/v1"
-        return endpoint, tiku.get("siliconflow_key", ""), ""
+    # 按链顺序取第一个配置齐全的大模型, 与运行时的题库回退语义一致
+    for provider in providers:
+        if provider == "AI":
+            return tiku.get("endpoint", ""), tiku.get("key", ""), tiku.get("http_proxy", "")
+        if provider == "SiliconFlow":
+            endpoint = tiku.get("siliconflow_endpoint", "") or "https://api.siliconflow.cn/v1"
+            # 模板里 siliconflow_endpoint 是完整请求地址, 而这里需要 OpenAI base_url
+            if endpoint.rstrip("/").endswith("/chat/completions"):
+                endpoint = endpoint.rstrip("/")[: -len("/chat/completions")]
+            return endpoint, tiku.get("siliconflow_key", ""), ""
     return None
 
 
@@ -344,6 +363,8 @@ def cmd_chapter_tree(args) -> None:
                                 "knowledgeid": p.get("id", ""),
                                 "ut": "s", "cpi": cpi, "v": "2025-0424-1038", "mooc2": 1,
                             }, nums="01")
+                            # 每章 2 个请求, 数百请求连发容易触发风控/验证码
+                            _time.sleep(0.25)
                     courses_out.append({"courseId": course_id, "chapters": chapters})
                     break
             except Exception:  # noqa: BLE001
@@ -372,12 +393,57 @@ def _collect_card_jobs(session, params: dict, nums: str = "0123456") -> list:
                     continue
                 seen.add(key)
                 prop = card.get("property", {}) or {}
+                if card.get("type") == "workid":
+                    # 作业卡片不带 isPassed 完成标记: job 标记存在=明确未完成;
+                    # 否则用作业页状态确认(可编辑=未提交, 显示答案/成绩=已完成)
+                    done = not card.get("job") and _work_job_done(session, params, data, card)
+                else:
+                    done = bool(card.get("isPassed"))
                 jobs.append({
                     "type": card.get("type", ""),
                     "name": prop.get("name") or prop.get("title") or card.get("name", ""),
-                    "done": bool(card.get("isPassed")),
+                    "done": done,
                 })
     return jobs
+
+
+def _work_job_done(session, params: dict, data: dict, card: dict) -> bool:
+    """查询作业页判断测验是否已完成.
+
+    提交后的测验页展示"我的答案/成绩", 未提交的则是可编辑表单(含 answerwqbid).
+    判断失败(网络异常/页面异常)时按未完成处理, 不影响学习流程.
+    """
+    jobid = str(card.get("jobid", ""))
+    defaults = data.get("defaults", {}) or {}
+    try:
+        resp = session.get(
+            "https://mooc1.chaoxing.com/mooc-ans/api/work",
+            params={
+                "api": "1",
+                "workId": jobid.replace("work-", ""),
+                "jobid": jobid,
+                "originJobId": jobid,
+                "needRedirect": "true",
+                "skipHeader": "true",
+                "knowledgeid": params.get("knowledgeid", ""),
+                "ktoken": defaults.get("ktoken", ""),
+                "cpi": params.get("cpi", ""),
+                "ut": "s",
+                "clazzId": params.get("clazzid", ""),
+                "type": "",
+                "enc": card.get("enc", ""),
+                "mooc2": "1",
+                "courseid": params.get("courseid", ""),
+                "aid": card.get("aid", ""),
+            },
+            timeout=20,
+        )
+        text = resp.text
+        if "answerwqbid" in text:
+            return False
+        return "我的答案" in text or "正确答案" in text
+    except Exception:  # noqa: BLE001 - 网络/超时按未完成处理
+        return False
 
 
 def cmd_chapter_jobs(args) -> None:

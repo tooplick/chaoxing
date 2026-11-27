@@ -72,13 +72,13 @@ class SessionManager:
     @classmethod
     def relogin_if_needed(cls, chaoxing_instance) -> bool:
         with cls._login_lock:
-            # 检查 cookie 会话是否仍然无效
-            if chaoxing_instance._validate_cookie_session():
+            # 检查当前会话是否仍然有效
+            if chaoxing_instance._validate_session():
                 return True
 
-            logger.info("Cookie session invalid, attempting thread-safe relogin...")
+            logger.info("Session invalid, attempting thread-safe relogin...")
             if chaoxing_instance.account and chaoxing_instance.account.username and chaoxing_instance.account.password:
-                login_result = chaoxing_instance.login(login_with_cookies=False)
+                login_result = chaoxing_instance.login()
                 if login_result.get("status"):
                     cls.update_cookies()
                     logger.info("Thread-safe relogin succeeded")
@@ -313,7 +313,9 @@ def _parse_work_record_detail(html_text: str) -> list[dict]:
         html_text: record-detail 页面 HTML
 
     Returns:
-        每题信息列表：{id, title, type_label, my_answer, correct_answer}
+        每题信息列表：{id, title, type_label, my_answer, correct_answer, marked_correct}
+        其中 marked_correct 为页面用图标(marking_dui/marking_cuo)直接标记的每题对错,
+        部分页面变体不渲染"正确答案"文本, 只能依赖该标记判断。
     """
     questions = []
     for qm in re.finditer(r'<div class="TiMu[^"]*singleQuesId" data="(\d+)"[^>]*>(.*?)(?=<div class="TiMu|$)', html_text, re.S):
@@ -347,15 +349,66 @@ def _parse_work_record_detail(html_text: str) -> list[dict]:
         my_raw = _extract_answer('我的答案')
         correct_raw = _extract_answer('正确答案')
 
+        # 每题对错图标标记: 部分页面变体不渲染"正确答案"文本, 而是在 answerScore 内用
+        # marking_dui(对)/marking_cuo(错) 图标标记。限定在 CorrectOrNot 容器内匹配,
+        # 避免误命中页面尾部 JS 模板代码中的同名选择器字符串。
+        marked_correct = None
+        mark_m = re.search(
+            r'<div[^>]*class="[^"]*CorrectOrNot[^"]*"[^>]*>\s*<span[^>]*class="[^"]*marking_(dui|cuo)[^"]*"',
+            qb,
+        )
+        if mark_m:
+            marked_correct = mark_m.group(1) == "dui"
+
         questions.append({
             "id": qid,
             "title": title,
             "type_label": type_label,
             "my_answer": my_raw or '',
             "correct_answer": correct_raw or '',
-            "parse_ok": my_raw is not None and correct_raw is not None,
+            "marked_correct": marked_correct,
+            "parse_ok": (my_raw is not None and correct_raw is not None) or marked_correct is not None,
         })
     return questions
+
+
+def _summarize_work_detail(detail: list[dict]) -> tuple[bool, list[str], int]:
+    """逐题判断对错，收集错误反馈。
+
+    优先使用页面的对错图标标记(marked_correct); 无标记时回退到
+    "我的答案/正确答案"文本比对。返回 (all_correct, feedback, unknown)。
+    """
+    feedback = []
+    all_correct = True
+    unknown = 0
+    for q in detail:
+        marked = q.get("marked_correct")
+        if marked is not None:
+            if not marked:
+                all_correct = False
+                my_ans = (q.get("my_answer") or "").strip()
+                feedback.append(
+                    f"- 题目：{q.get('title', '')}\n"
+                    f"  题型：{q.get('type_label', '')}\n"
+                    f"  你的上次答案：{my_ans or '(空)'}\n"
+                    f"  正确答案：（页面未显示, 请AI重新作答该题）"
+                )
+            continue
+        if not q.get("parse_ok", True):
+            unknown += 1
+            all_correct = False
+            continue
+        my_ans = (q.get("my_answer") or "").strip()
+        correct_ans = (q.get("correct_answer") or "").strip()
+        if normalize_answer_text(my_ans) != normalize_answer_text(correct_ans):
+            all_correct = False
+            feedback.append(
+                f"- 题目：{q.get('title', '')}\n"
+                f"  题型：{q.get('type_label', '')}\n"
+                f"  你的上次答案：{my_ans or '(空)'}\n"
+                f"  正确答案：{correct_ans or '(空)'}"
+            )
+    return all_correct, feedback, unknown
 
 
 _JUDGE_TRUE_SET = {'TRUE', 'T', '1', '对', '正确', '√', '是', 'YES', 'Y'}
@@ -390,25 +443,8 @@ class Chaoxing:
         self.rate_limiter = RateLimiter(0.5)  # 其他接口速率限制比较松
         self.video_log_limiter = RateLimiter(2)  # 上报进度极其容易卡验证码，限制2s一次
 
-    def login(self, login_with_cookies=False):
-        if login_with_cookies:
-            logger.info("Logging in with cookies")
-            SessionManager.update_cookies()
-            logger.debug(f"Logged in with cookies: {SessionManager.get_instance()._session.cookies}")
-            if not self._validate_cookie_session():
-                logger.warning("Cookie 登录校验失败，尝试使用账号密码重新登录")
-                if self.account and self.account.username and self.account.password:
-                    return self.login(login_with_cookies=False)
-                return {"status": False, "msg": "cookies 已失效，请更新 cookies 或提供账号密码"}
-            logger.info("登录成功...")
-            try:
-                realname = self.get_name()
-                if realname:
-                    logger.info(f"当前登录用户: {realname}")
-            except Exception as e:
-                logger.debug(f"获取当前登录用户名失败: {e}")
-            return {"status": True, "msg": "登录成功"}
-
+    def login(self):
+        """用账号密码登录, 成功后把 cookie 落盘供本进程后续请求复用."""
         _session = requests.Session()
         _url = "https://passport2.chaoxing.com/fanyalogin"
         _data = {
@@ -451,7 +487,7 @@ class Chaoxing:
             logger.debug(f"获取用户名失败: {e}")
         return ""
 
-    def _validate_cookie_session(self) -> bool:
+    def _validate_session(self) -> bool:
         session = SessionManager.get_instance()._session
         if not session.cookies.get("_uid"):
             return False
@@ -467,7 +503,7 @@ class Chaoxing:
                 timeout=8,
             )
         except RequestException as exc:
-            logger.debug("Cookie validation request failed: {}", exc)
+            logger.debug("Session validation request failed: {}", exc)
             return False
 
         if resp.status_code != 200:
@@ -1188,7 +1224,16 @@ class Chaoxing:
                         getattr(p, 'is_manual', False) or p.__class__.__name__ == 'TikuManual' for p in
                         getattr(self.tiku, 'providers', [])))
             )
-            if self.tiku.get_submit_params() == "1":
+            # 章节测验自动提交: 忽略题库覆盖率与题目来源, 答完一律提交
+            auto_submit = bool(self.kwargs.get("work_auto_submit", False))
+            if auto_submit:
+                questions["pyFlag"] = ""
+                if cover_rate < self.tiku.COVER_RATE * 100:
+                    logger.info(
+                        f"章节检测题库覆盖率{cover_rate:.0f}% 低于{self.tiku.COVER_RATE * 100:.0f}%，"
+                        "已开启自动提交, 仍然提交"
+                    )
+            elif self.tiku.get_submit_params() == "1":
                 questions["pyFlag"] = "1"
             elif is_manual_mode or cover_rate >= self.tiku.COVER_RATE * 100 or self.rollback_times >= 1:
                 questions["pyFlag"] = ""
@@ -1379,28 +1424,11 @@ class Chaoxing:
                         "score": 0.0,
                         "times": 0,
                     }
-                elif '正确答案' in html and '我的答案' in html:
-                    # 已提交详情页：解析成绩与对错
+                elif '我的答案' in html:
+                    # 已提交详情页：解析成绩与对错（页面可能只给对错图标而不给"正确答案"文本）
                     detail = _parse_work_record_detail(html)
                     if detail:
-                        feedback = []
-                        all_correct = True
-                        unknown = 0
-                        for q in detail:
-                            if not q.get("parse_ok", True):
-                                unknown += 1
-                                all_correct = False
-                                continue
-                            my_ans = (q.get("my_answer") or "").strip()
-                            correct_ans = (q.get("correct_answer") or "").strip()
-                            if normalize_answer_text(my_ans) != normalize_answer_text(correct_ans):
-                                all_correct = False
-                                feedback.append(
-                                    f"- 题目：{q.get('title', '')}\n"
-                                    f"  题型：{q.get('type_label', '')}\n"
-                                    f"  你的上次答案：{my_ans or '(空)'}\n"
-                                    f"  正确答案：{correct_ans or '(空)'}"
-                                )
+                        all_correct, feedback, unknown = _summarize_work_detail(detail)
                         m = re.search(r'本次成绩<i>([\d.]+)</i>分', html)
                         score = float(m.group(1)) if m else 0.0
                         return {
@@ -1449,25 +1477,8 @@ class Chaoxing:
             logger.warning("章节检测作答详情解析为空，跳过成绩检查")
             return None
 
-        # 3. 逐题判断对错，收集错误反馈（解析失配的题跳过并计数, 避免误判全错）
-        feedback = []
-        all_correct = True
-        unknown = 0
-        for q in detail:
-            if not q.get("parse_ok", True):
-                unknown += 1
-                all_correct = False
-                continue
-            my_ans = (q.get("my_answer") or "").strip()
-            correct_ans = (q.get("correct_answer") or "").strip()
-            if normalize_answer_text(my_ans) != normalize_answer_text(correct_ans):
-                all_correct = False
-                feedback.append(
-                    f"- 题目：{q.get('title', '')}\n"
-                    f"  题型：{q.get('type_label', '')}\n"
-                    f"  你的上次答案：{my_ans or '(空)'}\n"
-                    f"  正确答案：{correct_ans or '(空)'}"
-                )
+        # 3. 逐题判断对错，收集错误反馈（优先页面对错图标, 解析失配的题跳过并计数, 避免误判全错）
+        all_correct, feedback, unknown = _summarize_work_detail(detail)
 
         logger.debug(f"章节检测成绩: {latest_score} 分, 全部正确: {all_correct}, 错题数: {len(feedback)}, 未解析题数: {unknown}")
         return {
